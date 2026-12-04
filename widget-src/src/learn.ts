@@ -46,6 +46,63 @@ function cleanText(raw: string): string {
     .slice(0, MAX_CHARS);
 }
 
+/** Questions and answers a page lists in its structured data: often the answers of click-to-open FAQs. */
+function faqLines(doc: Document): string[] {
+  const lines: string[] = [];
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) return node.forEach(visit);
+    if (!node || typeof node !== 'object') return;
+    const item = node as Record<string, unknown>;
+    const type = item['@type'];
+    if ((type === 'Question' || (Array.isArray(type) && type.includes('Question'))) && typeof item.name === 'string') {
+      const answer = (item.acceptedAnswer as Record<string, unknown> | undefined)?.text;
+      if (typeof answer === 'string' && answer.trim()) lines.push(`Q: ${item.name.trim()}`, `A: ${answer.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}`);
+      return;
+    }
+    Object.values(item).forEach(visit);
+  };
+  doc.querySelectorAll('script[type="application/ld+json"]').forEach((script) => {
+    try {
+      visit(JSON.parse(script.textContent ?? ''));
+    } catch {
+      // Broken structured data: the page text still counts.
+    }
+  });
+  return lines;
+}
+
+const BLOCKS = 'p,div,section,article,header,footer,main,aside,nav,h1,h2,h3,h4,h5,h6,li,dt,dd,tr,td,th,details,summary,blockquote,figcaption,button,label';
+
+/** Text a visitor only sees after a click, such as closed FAQ answers and other tabs. */
+function hiddenLines(body: HTMLElement, visible: string): string[] {
+  const copy = body.cloneNode(true) as HTMLElement;
+  copy.querySelectorAll('script, style, noscript, template, svg, iframe').forEach((node) => node.remove());
+  copy.querySelectorAll(BLOCKS).forEach((node) => node.append('\n'));
+  const seen = new Set<string>();
+  return (copy.textContent ?? '')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line.length > 1 && !visible.includes(line) && !seen.has(line) && seen.add(line));
+}
+
+/** What a visitor sees first, then what they'd see by clicking, then FAQ answers from structured data. */
+function readDocument(doc: Document): string {
+  const visible = cleanText(doc.body.innerText);
+  const extra = hiddenLines(doc.body, visible);
+  const faq = faqLines(doc).filter((line) => !visible.includes(line.slice(3)));
+  return cleanText([visible, ...extra, ...(faq.length ? ['Frequently asked questions:', ...faq] : [])].join('\n'));
+}
+
+function linksIn(doc: Document, base: string): string[] {
+  return [...doc.querySelectorAll('a[href]')].map((link) => {
+    try {
+      return new URL(link.getAttribute('href') ?? '', base).toString();
+    } catch {
+      return '';
+    }
+  });
+}
+
 async function findPages(): Promise<string[]> {
   const pages = new Set<string>();
   const add = (href: string) => {
@@ -65,8 +122,8 @@ async function findPages(): Promise<string[]> {
   return [...pages];
 }
 
-/** Opens a page out of sight, lets it finish drawing, and reads what a visitor would see. */
-async function readPage(url: string): Promise<{ title: string; text: string }> {
+/** Opens a page out of sight, lets it finish drawing, and reads it, with the links it has. */
+async function readPage(url: string): Promise<{ title: string; text: string; links: string[] }> {
   const frame = document.createElement('iframe');
   frame.name = LEARN_FRAME_NAME;
   frame.setAttribute('aria-hidden', 'true');
@@ -82,7 +139,7 @@ async function readPage(url: string): Promise<{ title: string; text: string }> {
     await loaded;
     await wait(SETTLE_MS);
     const doc = frame.contentDocument;
-    if (doc?.body) return { title: doc.title, text: cleanText(doc.body.innerText) };
+    if (doc?.body) return { title: doc.title, text: readDocument(doc), links: linksIn(doc, url) };
   } catch {
     // A page that refuses to be framed is read as plain HTML below.
   } finally {
@@ -90,8 +147,12 @@ async function readPage(url: string): Promise<{ title: string; text: string }> {
   }
   const html = await (await fetch(url, { credentials: 'same-origin' })).text();
   const doc = new DOMParser().parseFromString(html, 'text/html');
+  const faq = faqLines(doc);
+  const links = linksIn(doc, url);
   doc.querySelectorAll('script, style, noscript, template').forEach((node) => node.remove());
-  return { title: doc.title, text: cleanText(doc.body?.textContent ?? '') };
+  doc.querySelectorAll(BLOCKS).forEach((node) => node.append('\n'));
+  const text = cleanText([doc.body?.textContent ?? '', ...(faq.length ? ['Frequently asked questions:', ...faq] : [])].join('\n'));
+  return { title: doc.title, text, links };
 }
 
 function showProgress(): (message: string, done?: boolean) => void {
@@ -123,12 +184,22 @@ export async function learnWebsite(apiUrl: string, token: string): Promise<void>
   show('NimbusPal is reading your website…');
   await wait(SETTLE_MS);
   const pages = await findPages();
+  const known = new Set(pages);
   let learned = 0;
   let expired = false;
-  for (const [index, url] of pages.entries()) {
+  // The list grows as pages link to others the home page doesn't, up to MAX_PAGES.
+  for (let index = 0; index < pages.length; index += 1) {
+    const url = pages[index]!;
     show(`NimbusPal is reading your website… page ${index + 1} of ${pages.length}`);
     try {
-      const { title, text } = await readPage(url);
+      const { title, text, links } = await readPage(url);
+      for (const link of links) {
+        const key = pageKey(link);
+        if (key && !known.has(key) && pages.length < MAX_PAGES) {
+          known.add(key);
+          pages.push(key);
+        }
+      }
       if (text.length < MIN_CHARS) continue;
       const response = await fetch(`${apiUrl.replace(/\/+$/, '')}/widget/learn`, {
         method: 'POST',
